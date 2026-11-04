@@ -19,6 +19,8 @@ Run:  python fred_pdm_K_12.py
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 
 import numpy as np
@@ -39,6 +41,33 @@ RECORD_SECONDS = 3.0          # length of the snippet captured by Record
 BASELINE_SECONDS = 5.0        # length of the averaging window for "Capture baseline"
 REFRESH_MS = 50               # dashboard refresh interval
 SPEC_SECONDS = SPEC_HISTORY * REFRESH_MS / 1000.0
+
+
+def prepare_qt_plugins():
+    """Make bundled macOS plugins discoverable before QApplication starts.
+
+    Some tools mark ignored virtual-environment files with UF_HIDDEN. Qt's
+    plugin scanner excludes those files even though they exist and can load.
+    Clear only that visibility flag on the installed Qt plugin libraries;
+    leave permissions, other flags, and the hidden .venv directory intact.
+    """
+    if sys.platform != "darwin":
+        return
+    plugin_dir = QtCore.QLibraryInfo.location(QtCore.QLibraryInfo.PluginsPath)
+    for directory, _, filenames in os.walk(plugin_dir):
+        for filename in filenames:
+            if not filename.endswith(".dylib"):
+                continue
+            path = os.path.join(directory, filename)
+            flags = os.stat(path).st_flags
+            if flags & stat.UF_HIDDEN:
+                try:
+                    os.chflags(path, flags & ~stat.UF_HIDDEN)
+                except OSError as error:
+                    raise RuntimeError(
+                        f"Qt cannot discover the hidden plugin {path}. "
+                        "Clear its macOS hidden flag or recreate .venv."
+                    ) from error
 
 
 # ---------------------------------------------------------------------------
@@ -1818,6 +1847,7 @@ class Dashboard(QtWidgets.QMainWindow):
 
 # ---------------------------------------------------------------------------
 def main():
+    prepare_qt_plugins()
     app = QtWidgets.QApplication(sys.argv)
     app.setStyleSheet(APP_QSS)
     w = Dashboard()

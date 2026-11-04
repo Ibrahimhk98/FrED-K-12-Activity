@@ -4,6 +4,10 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import unittest
+import stat
+import sys
+import tempfile
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -15,6 +19,7 @@ import fred_pdm_K_12 as d
 class DashboardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        d.prepare_qt_plugins()
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         cls.app.setStyleSheet(d.APP_QSS)
 
@@ -240,6 +245,28 @@ class DashboardTests(unittest.TestCase):
         expected = whole.next_block(4096)
         actual = np.concatenate([chunks.next_block() for _ in range(4)])
         np.testing.assert_allclose(actual, expected, atol=1e-6)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS file visibility flags")
+class MacStartupTests(unittest.TestCase):
+    def test_hidden_qt_plugin_becomes_discoverable_without_changing_other_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            platforms = Path(root) / "platforms"
+            platforms.mkdir()
+            plugin = platforms / "libqcocoa.dylib"
+            plugin.touch()
+            unrelated = platforms / "notes.txt"
+            unrelated.touch()
+            for path in (plugin, unrelated):
+                os.chflags(path, stat.UF_HIDDEN | stat.UF_NODUMP)
+            directory = QtCore.QDir(str(platforms))
+            self.assertNotIn(plugin.name, directory.entryList(QtCore.QDir.Files))
+            with patch.object(d.QtCore.QLibraryInfo, "location", return_value=root):
+                d.prepare_qt_plugins()
+            directory.refresh()
+            self.assertIn(plugin.name, directory.entryList(QtCore.QDir.Files))
+            self.assertEqual(os.stat(plugin).st_flags, stat.UF_NODUMP)
+            self.assertTrue(os.stat(unrelated).st_flags & stat.UF_HIDDEN)
 
 
 if __name__ == "__main__":

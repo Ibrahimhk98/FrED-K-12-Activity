@@ -45,6 +45,10 @@ The `.venv` folder is local to this project and excluded from Git.
 On macOS, the first run will prompt for microphone access — allow it in
 **System Settings → Privacy & Security → Microphone**.
 
+The launcher also repairs macOS hidden flags on bundled Qt plugin libraries.
+These flags can otherwise cause a `Could not find the Qt platform plugin
+"cocoa"` error even when the dependencies are installed correctly.
+
 ## Usage tips for the event
 
 1. Pick a microphone under **Where am I listening?** and press **Start listening**,
