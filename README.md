@@ -64,6 +64,11 @@ These flags can otherwise cause a `Could not find the Qt platform plugin
    a recording. Filtering affects the yellow traces and level meter; the
    spectrogram and healthy model always use original audio.
 
+Replay runs in a separate worker with a 200 ms audio buffer and converts the
+clip to the speaker's sample rate when necessary. Use **Stop playback** to end
+a replay early. If the recording status reports capture gaps, record a fresh
+clip; replay cannot reconstruct audio that the input device dropped.
+
 The spectrogram shows approximately ten seconds of history: time runs left to
 right, frequency runs bottom to top, and brighter colors indicate louder sound.
 The FFT peak follows the filtered trace when visible, otherwise the original

@@ -22,12 +22,13 @@ from __future__ import annotations
 import os
 import stat
 import sys
+from math import gcd
 
 import numpy as np
 import pyqtgraph as pg
 import sounddevice as sd
 from PyQt5 import QtCore, QtGui, QtWidgets
-from scipy.signal import butter, sosfilt, sosfilt_zi
+from scipy.signal import butter, resample_poly, sosfilt, sosfilt_zi
 
 # ---------------------------------------------------------------------------
 # Audio / DSP configuration
@@ -41,6 +42,7 @@ RECORD_SECONDS = 3.0          # length of the snippet captured by Record
 BASELINE_SECONDS = 5.0        # length of the averaging window for "Capture baseline"
 REFRESH_MS = 50               # dashboard refresh interval
 SPEC_SECONDS = SPEC_HISTORY * REFRESH_MS / 1000.0
+AUDIO_BUFFER_SECONDS = 0.2    # tolerate UI work without audio buffer dropouts
 
 
 def prepare_qt_plugins():
@@ -403,6 +405,52 @@ QMessageBox { background-color: #1a1530; }
 # ---------------------------------------------------------------------------
 # Audio engine
 # ---------------------------------------------------------------------------
+class PlaybackWorker(QtCore.QThread):
+    """Feed a buffered output stream without real-time Python callbacks."""
+
+    def __init__(self, clip: np.ndarray, capture_fs: int, parent=None):
+        super().__init__(parent)
+        self.clip = np.ascontiguousarray(clip, dtype=np.float32)
+        self.capture_fs = capture_fs
+        self.output_fs = capture_fs
+        self.underflows = 0
+        self.cancelled = False
+        self.error: str | None = None
+
+    def run(self):
+        try:
+            output_device = sd.default.device[1]
+            output = sd.query_devices(output_device, "output")
+            self.output_fs = int(round(output["default_samplerate"]))
+            audio = self.clip
+            if self.output_fs != self.capture_fs:
+                divisor = gcd(self.output_fs, self.capture_fs)
+                audio = resample_poly(audio, self.output_fs // divisor,
+                                      self.capture_fs // divisor)
+            # Filtering/resampling is finished before the stream starts.
+            audio = np.ascontiguousarray(np.clip(audio, -1.0, 1.0), dtype=np.float32)
+            if self.isInterruptionRequested():
+                self.cancelled = True
+                return
+            with sd.OutputStream(
+                device=output_device, samplerate=self.output_fs, channels=1,
+                dtype="float32", blocksize=0, latency=AUDIO_BUFFER_SECONDS,
+            ) as stream:
+                # Blocking writes run here, away from Qt's event loop. A
+                # generous native buffer covers brief Python/plotting stalls.
+                # Short writes also let Stop playback respond promptly.
+                chunk_size = max(1, int(0.1 * self.output_fs))
+                for offset in range(0, len(audio), chunk_size):
+                    if self.isInterruptionRequested():
+                        self.cancelled = True
+                        stream.abort()
+                        break
+                    self.underflows += int(stream.write(audio[offset:offset + chunk_size]))
+                # The context manager drains the final buffer before closing.
+        except Exception as error:
+            self.error = str(error)
+
+
 class AudioEngine(QtCore.QObject):
     """Owns the sounddevice InputStream and shared ring buffers."""
 
@@ -439,9 +487,11 @@ class AudioEngine(QtCore.QObject):
 
         # Recording
         self._recording = False
-        self._record_chunks: list[np.ndarray] = []
+        self._record_buffer: np.ndarray | None = None
         self._record_max = int(RECORD_SECONDS * fs)
         self._record_have = 0
+        self._record_dropouts = 0
+        self.last_record_dropouts = 0
         self.last_record_raw: np.ndarray | None = None
         self.last_record_flt: np.ndarray | None = None
         # Sample rate the last clip was captured at, so playback uses the same
@@ -458,11 +508,8 @@ class AudioEngine(QtCore.QObject):
         self._stop_synth_timer()
         self._device = device_index
 
-        # IMPORTANT: open the stream at the *device's native* sample rate.
-        # If we force 44100 Hz but the device runs at 48000 Hz (true of every
-        # modern USB-C mic and built-in mic on macOS), PortAudio resamples on
-        # capture; sd.play() then resamples again on output and the result is
-        # jittery / choppy audio. Using the native rate end-to-end fixes that.
+        # Capture at the input device's preferred rate. Playback separately
+        # resamples to the output device's preferred rate when needed.
         try:
             dev = sd.query_devices(device_index)
             native_fs = int(round(float(dev.get("default_samplerate") or self.fs)))
@@ -479,6 +526,7 @@ class AudioEngine(QtCore.QObject):
             self._stream = sd.InputStream(
                 samplerate=self.fs,
                 blocksize=0,
+                latency=AUDIO_BUFFER_SECONDS,
                 device=device_index,
                 channels=1,
                 dtype="float32",
@@ -610,34 +658,38 @@ class AudioEngine(QtCore.QObject):
     def start_recording(self):
         if not self.is_running or self._recording:
             return
-        self._record_chunks = []
+        # Allocate once on the GUI thread. The capture callback only copies
+        # into this array; it never concatenates a whole clip at its deadline.
+        self._record_buffer = np.empty(self._record_max, dtype=np.float32)
         self._record_have = 0
+        self._record_dropouts = 0
         self._recording = True
 
     def cancel_recording(self):
         if self._recording:
             self._recording = False
-            self._record_chunks = []
+            self._record_buffer = None
             self.recording_finished.emit(False)
 
     def _finish_recording(self):
-        if not self._record_chunks:
+        if self._record_buffer is None:
             self._recording = False
             return
-        raw = np.concatenate(self._record_chunks)[: self._record_max]
-        self.last_record_raw = raw.copy()
+        self.last_record_raw = self._record_buffer
         self.last_record_flt = None
         # Remember the capture rate for correct-pitch playback.
         self.last_record_fs = self.fs
-        self._record_chunks = []
+        self.last_record_dropouts = self._record_dropouts
+        self._record_buffer = None
         self._recording = False
         self.recording_finished.emit(True)
 
     # -- audio callback (runs on PortAudio thread) -----------------------
     def _callback(self, indata, frames, time_info, status):
-        if status:
-            # Print but don't crash the stream
-            print("audio status:", status, file=sys.stderr)
+        if self._recording and (status.input_overflow or status.input_underflow):
+            # Report from the GUI after capture, never print from this
+            # time-sensitive callback (console I/O can itself cause gaps).
+            self._record_dropouts += 1
         x = indata[:, 0].astype(np.float32, copy=False)
         if self._synth_active and self._synth_additive:
             x = np.clip(x + self.synth.next_block(len(x)), -1.0, 1.0).astype(np.float32)
@@ -665,13 +717,15 @@ class AudioEngine(QtCore.QObject):
         self.samples_received += n
 
         # Capture for recording
-        if self._recording:
+        recording = self._record_buffer
+        if self._recording and recording is not None:
             remaining = self._record_max - self._record_have
             take = min(remaining, n)
-            self._record_chunks.append(x[:take].copy())
-            self._record_have += take
-            if self._record_have >= self._record_max:
-                self._finish_recording()
+            recording[self._record_have:self._record_have + take] = x[:take]
+            if recording is self._record_buffer:
+                self._record_have += take
+                if self._record_have >= self._record_max:
+                    self._finish_recording()
 
     def get_views(self) -> tuple[np.ndarray, np.ndarray]:
         """Return oldest→newest linearised views of the raw/filtered buffers."""
@@ -706,6 +760,8 @@ class Dashboard(QtWidgets.QMainWindow):
         self.resize(1500, 900)
 
         self.engine = AudioEngine()
+        self._playback_worker: PlaybackWorker | None = None
+        self._playback_label = "original"
 
         # Spectrogram history (rows = time, cols = freq bins) — written via a
         # ring index instead of np.roll so each tick is allocation-free.
@@ -927,6 +983,9 @@ class Dashboard(QtWidgets.QMainWindow):
         self.play_flt_btn = QtWidgets.QPushButton("▶ Play filtered")
         self.play_flt_btn.clicked.connect(lambda: self._play_back(filtered=True))
         side.addWidget(self.play_flt_btn)
+        self.stop_playback_btn = QtWidgets.QPushButton("■ Stop playback")
+        self.stop_playback_btn.clicked.connect(self._stop_playback)
+        side.addWidget(self.stop_playback_btn)
         self.record_status = QtWidgets.QLabel("No recording yet.")
         self.record_status.setProperty("role", "hint")
         self.record_status.setWordWrap(True)
@@ -1216,10 +1275,13 @@ class Dashboard(QtWidgets.QMainWindow):
         ready = running and self.engine.samples_received >= FFT_SIZE
         self.baseline_btn.setEnabled(ready and not self._baseline_capturing)
         self.clear_baseline_btn.setEnabled(self.baseline_db is not None or self._baseline_capturing)
-        self.record_btn.setEnabled(running and not self.engine._recording)
-        has_clip = self.engine.last_record_raw is not None and not self.engine._recording
+        playing = self._playback_worker is not None
+        self.record_btn.setEnabled(running and not self.engine._recording and not playing)
+        has_clip = (self.engine.last_record_raw is not None and not self.engine._recording
+                    and not playing and not self._baseline_capturing)
         self.play_raw_btn.setEnabled(has_clip)
         self.play_flt_btn.setEnabled(has_clip and self.engine.chain.any_on)
+        self.stop_playback_btn.setEnabled(playing)
         sources = []
         if self.engine._stream is not None:
             sources.append("microphone")
@@ -1573,6 +1635,8 @@ class Dashboard(QtWidgets.QMainWindow):
         return
 
     def _on_record_clicked(self):
+        if self._playback_worker is not None:
+            return
         self.engine.start_recording()
         if self.engine._recording:
             self.record_status.setText(f"Recording {RECORD_SECONDS:.0f}s …")
@@ -1580,14 +1644,21 @@ class Dashboard(QtWidgets.QMainWindow):
 
     def _after_recording(self, completed: bool):
         if completed and self.engine.last_record_raw is not None:
-            self.record_status.setText(
-                f"Recorded {len(self.engine.last_record_raw)/self.engine.last_record_fs:.1f}s ✓")
+            if self.engine.last_record_dropouts:
+                self.record_status.setText(
+                    f"Recording has {self.engine.last_record_dropouts} audio gap(s). "
+                    "Record again for a clean clip.")
+            else:
+                self.record_status.setText(
+                    f"Recorded {len(self.engine.last_record_raw)/self.engine.last_record_fs:.1f}s ✓")
         else:
             previous = " Previous clip kept." if self.engine.last_record_raw is not None else ""
             self.record_status.setText(f"Recording cancelled.{previous}")
         self._sync_controls()
 
     def _play_back(self, filtered: bool):
+        if self._playback_worker is not None or self.engine._recording:
+            return
         raw = self.engine.last_record_raw
         if raw is None:
             self.record_status.setText("Nothing recorded yet.")
@@ -1630,15 +1701,35 @@ class Dashboard(QtWidgets.QMainWindow):
         # Final safety clip in case the filter chain rang the signal up
         np.clip(clip, -1.0, 1.0, out=clip)
 
-        try:
-            sd.stop()
-            sd.play(clip, self.engine.last_record_fs)
-            self.record_status.setText(
-                f"Playing {'filtered' if filtered else 'original'} clip "
-                f"(peak {20*np.log10(peak+1e-12):.0f} dBFS)"
-            )
-        except Exception as e:
-            self.record_status.setText(f"Playback error: {e}")
+        self._playback_label = "filtered" if filtered else "original"
+        self._playback_worker = PlaybackWorker(clip, self.engine.last_record_fs, self)
+        self._playback_worker.finished.connect(self._after_playback)
+        self.record_status.setText(f"Playing {self._playback_label} clip…")
+        self._sync_controls()
+        self._playback_worker.start()
+
+    def _stop_playback(self):
+        if self._playback_worker is not None:
+            self._playback_worker.requestInterruption()
+            self.record_status.setText("Stopping playback…")
+
+    def _after_playback(self):
+        worker = self._playback_worker
+        if worker is None:
+            return
+        self._playback_worker = None
+        if worker.error:
+            self.record_status.setText(f"Playback error: {worker.error}")
+        elif worker.cancelled:
+            self.record_status.setText("Playback stopped.")
+        elif worker.underflows:
+            self.record_status.setText("Playback had an audio gap. Try replaying the clip.")
+        elif self.engine.last_record_dropouts:
+            self.record_status.setText("Playback finished. This recording contains capture gaps; record again.")
+        else:
+            self.record_status.setText(f"Played {self._playback_label} clip ✓")
+        worker.deleteLater()
+        self._sync_controls()
 
     # -- DSP helpers -----------------------------------------------------
     def _compute_fft_db(self, x: np.ndarray) -> np.ndarray:
@@ -1836,10 +1927,12 @@ class Dashboard(QtWidgets.QMainWindow):
         self.timer.stop()
         if self._baseline_timer is not None:
             self._baseline_timer.stop()
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        if self._playback_worker is not None:
+            self._playback_worker.requestInterruption()
+            # The worker checks cancellation every 100 ms and owns stream
+            # cleanup. Never destroy a QThread while it is still running.
+            self._playback_worker.wait()
+            self._playback_worker = None
         self.engine.stop()
         self.engine.stop_synth()
         super().closeEvent(event)

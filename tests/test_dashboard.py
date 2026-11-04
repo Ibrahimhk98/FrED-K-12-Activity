@@ -150,12 +150,59 @@ class DashboardTests(unittest.TestCase):
         expected_chain.update_cutoffs(lp=2000)
         expected = expected_chain.process_offline(raw)
         expected *= min(0.7 / np.max(np.abs(expected)), 4.0)
-        with patch.object(d.sd, "play") as play:
+        with patch.object(d.PlaybackWorker, "start"):
             self.w._play_back(True)
-        actual, rate = play.call_args.args
-        self.assertEqual(rate, 44100)
+        actual = self.w._playback_worker.clip
+        self.assertEqual(self.w._playback_worker.capture_fs, 44100)
         np.testing.assert_allclose(actual, expected, atol=1e-6)
         np.testing.assert_array_equal(self.w.engine.last_record_raw, raw)
+
+    def test_microphone_recording_preserves_every_sample_across_variable_blocks(self):
+        self.start_synth()
+        engine = self.w.engine
+        engine.start_recording()
+        samples = (0.2 * np.sin(2 * np.pi * 440 * np.arange(engine._record_max) / engine.fs)).astype(np.float32)
+        offset = 0
+        block_sizes = [137, 512, 2048, 731, 4096]
+        block = 0
+        while offset < len(samples):
+            count = min(block_sizes[block % len(block_sizes)], len(samples) - offset)
+            incoming = samples[offset:offset + count].copy().reshape(-1, 1)
+            engine._callback(incoming, count, None, d.sd.CallbackFlags())
+            incoming.fill(0)  # PortAudio reuses callback memory after return.
+            offset += count
+            block += 1
+        self.assertFalse(engine._recording)
+        np.testing.assert_array_equal(engine.last_record_raw, samples)
+        self.assertEqual(engine.last_record_dropouts, 0)
+
+    def test_capture_gaps_are_reported_in_recording_status(self):
+        self.start_synth()
+        engine = self.w.engine
+        self.w.record_btn.click()
+        status = Mock(input_overflow=True, input_underflow=False)
+        engine._callback(np.zeros((512, 1), dtype=np.float32), 512, None, status)
+        self.feed(int(np.ceil(d.RECORD_SECONDS * engine.fs / d.BLOCK_SIZE)))
+        self.assertEqual(engine.last_record_dropouts, 1)
+        self.assertIn("audio gap", self.w.record_status.text())
+
+    def test_playback_controls_prevent_restarts_and_recover_after_completion(self):
+        self.start_synth()
+        self.w.engine.last_record_raw = np.full(10000, 0.1, dtype=np.float32)
+        with patch.object(d.PlaybackWorker, "start"):
+            self.w._play_back(False)
+        worker = self.w._playback_worker
+        self.assertFalse(self.w.record_btn.isEnabled())
+        self.assertFalse(self.w.play_raw_btn.isEnabled())
+        self.assertTrue(self.w.stop_playback_btn.isEnabled())
+        self.w._play_back(True)
+        self.assertIs(self.w._playback_worker, worker)
+        worker.cancelled = True
+        self.w._after_playback()
+        self.assertTrue(self.w.record_btn.isEnabled())
+        self.assertTrue(self.w.play_raw_btn.isEnabled())
+        self.assertFalse(self.w.stop_playback_btn.isEnabled())
+        self.assertEqual(self.w.record_status.text(), "Playback stopped.")
 
     def test_fft_full_scale_and_spectrogram_orientation(self):
         self.start_synth()
@@ -245,6 +292,59 @@ class DashboardTests(unittest.TestCase):
         expected = whole.next_block(4096)
         actual = np.concatenate([chunks.next_block() for _ in range(4)])
         np.testing.assert_allclose(actual, expected, atol=1e-6)
+
+
+class PlaybackTests(unittest.TestCase):
+    def test_output_resampling_preserves_pitch_duration_and_contiguous_samples(self):
+        source = (0.3 * np.sin(2 * np.pi * 1000 * np.arange(48000) / 48000)).astype(np.float32)
+        worker = d.PlaybackWorker(source, 48000)
+        stream = Mock()
+        stream.__enter__ = Mock(return_value=stream)
+        stream.__exit__ = Mock(return_value=False)
+        stream.write.return_value = False
+        with patch.object(d.sd, "query_devices", return_value={"default_samplerate": 44100}), \
+                patch.object(d.sd, "OutputStream", return_value=stream) as output:
+            worker.run()
+        self.assertIsNone(worker.error)
+        self.assertNotIn("callback", output.call_args.kwargs)
+        self.assertEqual(output.call_args.kwargs["latency"], d.AUDIO_BUFFER_SECONDS)
+        actual = np.concatenate([call.args[0] for call in stream.write.call_args_list])
+        self.assertEqual(len(actual), 44100)
+        self.assertEqual(actual.dtype, np.float32)
+        np.testing.assert_allclose(actual, d.resample_poly(source, 147, 160), atol=1e-6)
+        self.assertEqual(np.argmax(np.abs(np.fft.rfft(actual))), 1000)
+        self.assertEqual(worker.underflows, 0)
+        stream.__exit__.assert_called_once()
+
+    def test_stop_aborts_buffered_audio_and_closes_stream(self):
+        worker = d.PlaybackWorker(np.ones(48000, dtype=np.float32), 48000)
+        stream = Mock()
+        stream.__enter__ = Mock(return_value=stream)
+        stream.__exit__ = Mock(return_value=False)
+        stream.write.return_value = False
+        with patch.object(d.sd, "query_devices", return_value={"default_samplerate": 48000}), \
+                patch.object(d.sd, "OutputStream", return_value=stream), \
+                patch.object(worker, "isInterruptionRequested", side_effect=[False, False, True]):
+            worker.run()
+        self.assertTrue(worker.cancelled)
+        self.assertEqual(stream.write.call_count, 1)
+        stream.abort.assert_called_once()
+        stream.__exit__.assert_called_once()
+
+    def test_output_errors_and_underruns_are_retained_for_the_ui(self):
+        worker = d.PlaybackWorker(np.zeros(1000, dtype=np.float32), 48000)
+        with patch.object(d.sd, "query_devices", side_effect=RuntimeError("No output device")):
+            worker.run()
+        self.assertEqual(worker.error, "No output device")
+        worker = d.PlaybackWorker(np.zeros(1000, dtype=np.float32), 48000)
+        stream = Mock()
+        stream.__enter__ = Mock(return_value=stream)
+        stream.__exit__ = Mock(return_value=False)
+        stream.write.return_value = True
+        with patch.object(d.sd, "query_devices", return_value={"default_samplerate": 48000}), \
+                patch.object(d.sd, "OutputStream", return_value=stream):
+            worker.run()
+        self.assertEqual(worker.underflows, 1)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS file visibility flags")
