@@ -10,17 +10,16 @@ Streams audio from a selected input device and visualises:
   * Spectrogram waterfall
   * RMS / dB level meter
   * Dominant-frequency readout
-  * Baseline-vs-current spectral deviation (anomaly score + alarm)
+  * Learned brightness/noisiness baseline (anomaly score + alarm)
   * LPF / HPF / BPF Butterworth filter chain (toggleable, adjustable)
   * Record short snippet, play back filtered or unfiltered
 
-Run:  python fred_pdm_dashboard.py
+Run:  python fred_pdm_K_12.py
 """
 
 from __future__ import annotations
 
 import sys
-from collections import deque
 
 import numpy as np
 import pyqtgraph as pg
@@ -38,6 +37,8 @@ FFT_SIZE = 4096               # samples used for each FFT frame
 SPEC_HISTORY = 200            # number of FFT frames kept in the spectrogram
 RECORD_SECONDS = 3.0          # length of the snippet captured by Record
 BASELINE_SECONDS = 5.0        # length of the averaging window for "Capture baseline"
+REFRESH_MS = 50               # dashboard refresh interval
+SPEC_SECONDS = SPEC_HISTORY * REFRESH_MS / 1000.0
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +56,7 @@ def design_filter(kind: str, fs: int, f1: float, f2: float | None = None, order:
         wn = np.clip(f1 / nyq, 1e-4, 0.999)
         return butter(order, wn, btype="high", output="sos")
     if kind == "band":
-        lo = np.clip(min(f1, f2) / nyq, 1e-4, 0.999)
+        lo = np.clip(min(f1, f2) / nyq, 1e-4, 0.998)
         hi = np.clip(max(f1, f2) / nyq, 1e-4, 0.999)
         if hi <= lo:
             hi = min(lo + 1e-3, 0.999)
@@ -94,6 +95,11 @@ class FilterChain:
             self.bp_lo = float(bp_lo)
         if bp_hi is not None:
             self.bp_hi = float(bp_hi)
+        maximum = int(self.fs * 0.499)
+        self.lp_cut = float(np.clip(self.lp_cut, 50, maximum))
+        self.hp_cut = float(np.clip(self.hp_cut, 20, maximum))
+        self.bp_lo = float(np.clip(self.bp_lo, 20, maximum - 1))
+        self.bp_hi = float(np.clip(self.bp_hi, self.bp_lo + 1, maximum))
         self._rebuild()
 
     def process(self, x: np.ndarray) -> np.ndarray:
@@ -193,8 +199,7 @@ class SynthSource:
             sig += self._render_impulses(t0, n, ring_hz=3500.0, rate_hz=18.0, amp=0.6)
         elif p == "Belt squeal":
             # 2–3 kHz tone with FM wobble
-            fm = 30.0 + 8.0 * np.sin(2 * np.pi * 3.0 * t)
-            phase = 2 * np.pi * np.cumsum(2400.0 + fm) / fs + 2 * np.pi * (t0 / fs) * 2400.0
+            phase = 2 * np.pi * 2430.0 * t - (8.0 / 3.0) * np.cos(2 * np.pi * 3.0 * t)
             sig += 0.35 * np.sin(phase)
         elif p == "Looseness / rub":
             # Half-order subharmonic + broadband thumps
@@ -246,7 +251,7 @@ class SynthSource:
 # ---------------------------------------------------------------------------
 APP_QSS = """
 * {
-    font-family: "SF Pro Rounded", "Helvetica Neue", "Segoe UI", "Arial Rounded MT Bold", sans-serif;
+    font-family: "Helvetica Neue", sans-serif;
     color: #f4f1ff;
 }
 QMainWindow, QWidget {
@@ -267,6 +272,14 @@ QLabel[role="hint"] {
     font-size: 11px;
     font-style: italic;
 }
+QLabel#peakReadout { font-size: 48px; font-weight: 700; }
+QLabel#alarmReadout { font-size: 36px; font-weight: 700; }
+QFrame#demoBanner QLabel, QFrame#bigBanner QLabel { background-color: transparent; }
+QScrollArea { border: none; }
+QScrollBar:vertical { background: #1a1530; width: 10px; margin: 0; }
+QScrollBar::handle:vertical { background: #4a417f; min-height: 30px; border-radius: 5px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QPushButton {
     background-color: #2e2a5a;
     color: #f4f1ff;
@@ -368,6 +381,7 @@ class AudioEngine(QtCore.QObject):
     # a device whose native rate differs from the default).  Listeners should
     # rebuild any cached fs-dependent state (FFT freq axis, plot rects, etc.).
     samplerate_changed = QtCore.pyqtSignal(int)
+    recording_finished = QtCore.pyqtSignal(bool)
 
     def __init__(self, fs: int = SAMPLE_RATE, block: int = BLOCK_SIZE):
         super().__init__()
@@ -380,6 +394,7 @@ class AudioEngine(QtCore.QObject):
         self.flt_buf = np.zeros(n_wave, dtype=np.float32)
         # Write index for the ring buffers; data is written at [_w : _w+n] (mod len)
         self._w = 0
+        self.samples_received = 0
         # A linear view (oldest → newest) is recomputed lazily for plotting
         self._raw_view = np.zeros(n_wave, dtype=np.float32)
         self._flt_view = np.zeros(n_wave, dtype=np.float32)
@@ -411,6 +426,7 @@ class AudioEngine(QtCore.QObject):
 
     def start(self, device_index: int):
         self.stop()
+        self._stop_synth_timer()
         self._device = device_index
 
         # IMPORTANT: open the stream at the *device's native* sample rate.
@@ -429,15 +445,22 @@ class AudioEngine(QtCore.QObject):
 
         # blocksize=0 lets PortAudio pick its native hardware block size,
         # which avoids extra buffer adaptation and dropouts.
-        self._stream = sd.InputStream(
-            samplerate=self.fs,
-            blocksize=0,
-            device=device_index,
-            channels=1,
-            dtype="float32",
-            callback=self._callback,
-        )
-        self._stream.start()
+        self.reset_buffers()
+        try:
+            self._stream = sd.InputStream(
+                samplerate=self.fs,
+                blocksize=0,
+                device=device_index,
+                channels=1,
+                dtype="float32",
+                callback=self._callback,
+            )
+            self._stream.start()
+        except Exception:
+            self.stop()
+            if self._synth_active:
+                self._start_synth_timer()
+            raise
         if self._synth_active and self._synth_additive:
             self._stop_synth_timer()
 
@@ -445,6 +468,7 @@ class AudioEngine(QtCore.QObject):
         """Reconfigure all fs-dependent state for a new sample rate."""
         if new_fs == self.fs:
             return
+        self.cancel_recording()
         self.fs = new_fs
         # Resize ring buffers to keep WAVEFORM_SECONDS of audio.
         n_wave = int(WAVEFORM_SECONDS * new_fs)
@@ -453,6 +477,7 @@ class AudioEngine(QtCore.QObject):
         self._raw_view = np.zeros(n_wave, dtype=np.float32)
         self._flt_view = np.zeros(n_wave, dtype=np.float32)
         self._w = 0
+        self.samples_received = 0
         # Rebuild filter chain at the new fs while preserving the user's settings.
         old = self.chain
         self.chain = FilterChain(new_fs)
@@ -461,7 +486,11 @@ class AudioEngine(QtCore.QObject):
                                   bp_lo=old.bp_lo, bp_hi=old.bp_hi)
         # Update the recording buffer size and the synth source.
         self._record_max = int(RECORD_SECONDS * new_fs)
+        preset = self.synth.preset
         self.synth = SynthSource(new_fs, self.block)
+        self.synth.set_preset(preset)
+        if self._synth_timer is not None and self._synth_timer.isActive():
+            self._start_synth_timer()
         self.samplerate_changed.emit(new_fs)
 
     def stop(self):
@@ -472,6 +501,18 @@ class AudioEngine(QtCore.QObject):
             except Exception:
                 pass
             self._stream = None
+        self.cancel_recording()
+
+    @property
+    def is_running(self) -> bool:
+        return self._stream is not None or self._synth_active
+
+    def reset_buffers(self):
+        self.raw_buf.fill(0)
+        self.flt_buf.fill(0)
+        self._w = 0
+        self.samples_received = 0
+        self.chain._rebuild()
 
     # -- synth (soundboard) ---------------------------------------------
     def is_synth_active(self) -> bool:
@@ -484,6 +525,8 @@ class AudioEngine(QtCore.QObject):
         when the mic is running. If no mic is running, it falls back to a
         timer-generated synth-only stream so the soundboard still works.
         """
+        if not self.is_running:
+            self.reset_buffers()
         self.synth.set_preset(preset)
         self._synth_active = True
         if self._synth_additive and self._stream is not None:
@@ -515,12 +558,14 @@ class AudioEngine(QtCore.QObject):
         self.synth.set_preset(preset)
 
     def stop_synth(self):
+        self.cancel_recording()
         self._stop_synth_timer()
         self._synth_active = False
 
     def _start_synth_timer(self):
         if self._synth_timer is None:
-            self._synth_timer = QtCore.QTimer()
+            self._synth_timer = QtCore.QTimer(self)
+            self._synth_timer.setTimerType(QtCore.Qt.PreciseTimer)
             self._synth_timer.timeout.connect(self._synth_tick)
         interval_ms = max(1, int(1000 * self.block / self.fs))
         self._synth_timer.start(interval_ms)
@@ -534,19 +579,30 @@ class AudioEngine(QtCore.QObject):
 
     # -- recording -------------------------------------------------------
     def start_recording(self):
+        if not self.is_running or self._recording:
+            return
         self._record_chunks = []
         self._record_have = 0
         self._recording = True
 
+    def cancel_recording(self):
+        if self._recording:
+            self._recording = False
+            self._record_chunks = []
+            self.recording_finished.emit(False)
+
     def _finish_recording(self):
-        self._recording = False
         if not self._record_chunks:
+            self._recording = False
             return
         raw = np.concatenate(self._record_chunks)[: self._record_max]
         self.last_record_raw = raw.copy()
-        self.last_record_flt = self.chain.process_offline(raw)
+        self.last_record_flt = None
         # Remember the capture rate for correct-pitch playback.
         self.last_record_fs = self.fs
+        self._record_chunks = []
+        self._recording = False
+        self.recording_finished.emit(True)
 
     # -- audio callback (runs on PortAudio thread) -----------------------
     def _callback(self, indata, frames, time_info, status):
@@ -577,6 +633,7 @@ class AudioEngine(QtCore.QObject):
             self.flt_buf[w:] = y[:first]
             self.flt_buf[: end - L] = y[first:]
         self._w = end % L
+        self.samples_received += n
 
         # Capture for recording
         if self._recording:
@@ -626,8 +683,8 @@ class Dashboard(QtWidgets.QMainWindow):
         self.n_bins = FFT_SIZE // 2 + 1
         self.spec_img = np.full((SPEC_HISTORY, self.n_bins), -120.0, dtype=np.float32)
         self._spec_w = 0
-        # ML feature baseline storage (list of (centroid, flatness, log_rms, kurtosis) per frame)
-        self._baseline_feats: list[tuple[float, float, float, float]] = []
+        # ML feature baseline storage: (brightness, noisiness) per frame.
+        self._baseline_feats: list[tuple[float, float]] = []
 
         # Cached DSP state to avoid per-tick allocations
         self._fft_window = np.hanning(FFT_SIZE).astype(np.float32)
@@ -660,6 +717,8 @@ class Dashboard(QtWidgets.QMainWindow):
         self._baseline_frames = 0
         self._baseline_end_ms = 0
         self._baseline_timer: QtCore.QTimer | None = None
+        self._baseline_last_sample = 0
+        self._last_plot_sample = 0
 
         # Demo-script state
         self.demo_step = -1  # -1 == inactive
@@ -667,12 +726,15 @@ class Dashboard(QtWidgets.QMainWindow):
         self._build_ui()
         self._populate_devices()
         self.engine.samplerate_changed.connect(self._on_samplerate_changed)
+        self.engine.recording_finished.connect(self._after_recording)
+        self.device_combo.currentIndexChanged.connect(self._on_device_changed)
+        self._sync_controls()
 
         # GUI refresh timer (~20 fps is plenty for visual feedback and far
         # lighter on CPU than 30 fps when log-FFT + spectrogram are drawing).
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._update_plots)
-        self.timer.start(50)
+        self.timer.start(REFRESH_MS)
 
     # -- UI construction -------------------------------------------------
     def _section(self, text: str) -> QtWidgets.QLabel:
@@ -706,6 +768,7 @@ class Dashboard(QtWidgets.QMainWindow):
         side_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         side_host = QtWidgets.QWidget()
         side = QtWidgets.QVBoxLayout(side_host)
+        side.setContentsMargins(8, 4, 12, 12)
         side.setSpacing(6)
         side_scroll.setWidget(side_host)
         root.addWidget(side_scroll, 0)
@@ -721,19 +784,34 @@ class Dashboard(QtWidgets.QMainWindow):
         # Device picker
         side.addWidget(self._section("🎧 Where am I listening?"))
         self.device_combo = QtWidgets.QComboBox()
+        self.device_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.device_combo.setMinimumContentsLength(18)
         side.addWidget(self.device_combo)
+
+        self.synth_combo = QtWidgets.QComboBox()
+        self.synth_combo.addItem("🎙️ Microphone only", userData=None)
+        for name in SYNTH_PRESETS:
+            self.synth_combo.addItem(name, userData=name)
+        self.synth_combo.currentIndexChanged.connect(self._on_synth_changed)
+        side.addWidget(self.synth_combo)
+        self.synth_inject_cb = QtWidgets.QCheckBox("Mix soundboard with microphone")
+        self.synth_inject_cb.setChecked(True)
+        self.synth_inject_cb.toggled.connect(self._on_synth_inject_toggled)
+        side.addWidget(self.synth_inject_cb)
+        side.addWidget(self._hint("No machine? Choose a soundboard preset. Record and replay a clip to hear it."))
         self.start_btn = QtWidgets.QPushButton("▶  Start listening")
         self.start_btn.setCheckable(True)
         self.start_btn.toggled.connect(self._on_start_toggled)
         self.start_btn.setMinimumHeight(40)
         side.addWidget(self.start_btn)
+        self.source_status = self._hint("Stopped — choose a source to begin.")
+        side.addWidget(self.source_status)
 
         side.addSpacing(8)
 
         # Filters
         side.addWidget(self._section("🎛️  Sound filters"))
-        side.addWidget(self._hint("Toggle a filter and drag the slider — "
-                                  "hear what frequencies get kept or cut."))
+        side.addWidget(self._hint("Choose frequencies to keep. Use Play filtered to hear the result."))
         self.lp_btn, self.lp_slider, self.lp_lbl = self._make_filter_row(
             "Low-pass", 50, 20000, int(self.engine.chain.lp_cut),
             lambda v: self._on_lp_changed(v),
@@ -748,25 +826,22 @@ class Dashboard(QtWidgets.QMainWindow):
         side.addLayout(self.hp_btn_row)
 
         # Band-pass needs two sliders
-        bp_lbl = QtWidgets.QLabel("Band-pass")
-        bp_lbl.setStyleSheet("color:#a89cd9;font-weight:600;")
-        side.addWidget(bp_lbl)
-        self.bp_btn = QtWidgets.QPushButton("🎯 BPF off")
+        self.bp_btn = QtWidgets.QPushButton("Band-pass · Off")
         self.bp_btn.setCheckable(True)
         self.bp_btn.toggled.connect(lambda on: self._on_filter_toggled("bp", on))
         side.addWidget(self.bp_btn)
         self.bp_lo_slider, self.bp_lo_lbl = self._make_slider(
-            "  low", 20, 20000, int(self.engine.chain.bp_lo), self._on_bp_lo_changed)
+            "Lower cutoff", 20, 19999, int(self.engine.chain.bp_lo), self._on_bp_lo_changed)
         side.addLayout(self.bp_lo_lbl[1])
         self.bp_hi_slider, self.bp_hi_lbl = self._make_slider(
-            "  high", 20, 20000, int(self.engine.chain.bp_hi), self._on_bp_hi_changed)
+            "Upper cutoff", 21, 20000, int(self.engine.chain.bp_hi), self._on_bp_hi_changed)
         side.addLayout(self.bp_hi_lbl[1])
 
         side.addSpacing(8)
 
         # FFT trace toggles
         side.addWidget(self._section("📈  What to show on the FFT"))
-        self.show_raw_cb = QtWidgets.QCheckBox("Raw spectrum (original sound)")
+        self.show_raw_cb = QtWidgets.QCheckBox("Original spectrum")
         self.show_raw_cb.setChecked(True)
         self.show_flt_cb = QtWidgets.QCheckBox("Filtered spectrum")
         self.show_flt_cb.setChecked(True)
@@ -779,7 +854,7 @@ class Dashboard(QtWidgets.QMainWindow):
         side.addWidget(self._section("🎯  Learn the healthy sound"))
         side.addWidget(self._hint(
             f"Press the button while the machine is healthy. "
-            f"We'll listen for {BASELINE_SECONDS:.0f} seconds and remember it."))
+            f"We'll learn from {BASELINE_SECONDS:.0f} seconds of original audio."))
         self.baseline_btn = QtWidgets.QPushButton("🎓 Capture baseline")
         self.baseline_btn.setMinimumHeight(40)
         self.baseline_btn.clicked.connect(self._on_capture_baseline)
@@ -789,10 +864,10 @@ class Dashboard(QtWidgets.QMainWindow):
         side.addWidget(self.clear_baseline_btn)
 
         side.addWidget(self._hint(
-            "Alarm sensitivity = how far the sound may drift before the alarm rings, "
-            "measured in 'healthy circles'. 1.0 sits on the edge; higher = calmer."))
+            "Alarm threshold: allowed distance from the healthy sound. "
+            "A higher number makes the alarm less sensitive."))
         thresh_row = QtWidgets.QHBoxLayout()
-        thresh_row.addWidget(QtWidgets.QLabel("Alarm sensitivity:"))
+        thresh_row.addWidget(QtWidgets.QLabel("Alarm threshold:"))
         self.thresh_spin = QtWidgets.QDoubleSpinBox()
         self.thresh_spin.setRange(1.0, 5.0)
         self.thresh_spin.setSingleStep(0.25)
@@ -802,6 +877,7 @@ class Dashboard(QtWidgets.QMainWindow):
         side.addLayout(thresh_row)
 
         self.anomaly_lbl = QtWidgets.QLabel("Anomaly score: — (no baseline yet)")
+        self.anomaly_lbl.setWordWrap(True)
         f = self.anomaly_lbl.font()
         f.setPointSize(13)
         f.setBold(True)
@@ -824,30 +900,14 @@ class Dashboard(QtWidgets.QMainWindow):
         side.addWidget(self.play_flt_btn)
         self.record_status = QtWidgets.QLabel("No recording yet.")
         self.record_status.setProperty("role", "hint")
+        self.record_status.setWordWrap(True)
         side.addWidget(self.record_status)
-
-        side.addSpacing(8)
-
-        # Soundboard (synthetic fault sources)
-        side.addWidget(self._section("🎵  Soundboard — fake faults"))
-        side.addWidget(self._hint(
-            "No machine handy? Pick a preset to hear what each fault sounds like."))
-        self.synth_combo = QtWidgets.QComboBox()
-        self.synth_combo.addItem("🎙️ Off — use my microphone", userData=None)
-        for name in SYNTH_PRESETS:
-            self.synth_combo.addItem(name, userData=name)
-        self.synth_combo.currentIndexChanged.connect(self._on_synth_changed)
-        side.addWidget(self.synth_combo)
-        self.synth_inject_cb = QtWidgets.QCheckBox("Inject synth while mic on (additive)")
-        self.synth_inject_cb.setChecked(True)
-        self.synth_inject_cb.toggled.connect(self._on_synth_inject_toggled)
-        side.addWidget(self.synth_inject_cb)
 
         side.addSpacing(8)
 
         # Presentation / event mode
         side.addWidget(self._section("🎬  Show mode"))
-        self.bigtext_cb = QtWidgets.QCheckBox("BIG text mode (see it from far away)")
+        self.bigtext_cb = QtWidgets.QCheckBox("Large readouts")
         self.bigtext_cb.toggled.connect(self._on_bigtext_toggled)
         side.addWidget(self.bigtext_cb)
         self.demo_btn = QtWidgets.QPushButton("🚀 Start guided demo")
@@ -863,9 +923,10 @@ class Dashboard(QtWidgets.QMainWindow):
 
         # Demo-script banner (one big button, hidden until activated)
         self.demo_banner = QtWidgets.QFrame()
+        self.demo_banner.setObjectName("demoBanner")
         self.demo_banner.setFrameShape(QtWidgets.QFrame.StyledPanel)
         self.demo_banner.setStyleSheet(
-            "QFrame { background-color: #2a1a4a; border: 3px solid #7c6cff; border-radius: 14px; }"
+            "QFrame#demoBanner { background-color: #2a1a4a; border: 3px solid #7c6cff; border-radius: 14px; }"
         )
         demo_lay = QtWidgets.QHBoxLayout(self.demo_banner)
         self.demo_step_lbl = QtWidgets.QLabel("")
@@ -877,7 +938,7 @@ class Dashboard(QtWidgets.QMainWindow):
         self.demo_next_btn = QtWidgets.QPushButton("Next ▶")
         nf = self.demo_next_btn.font(); nf.setPointSize(18); nf.setBold(True)
         self.demo_next_btn.setFont(nf)
-        self.demo_next_btn.setMinimumSize(180, 70)
+        self.demo_next_btn.setMinimumSize(110, 54)
         self.demo_next_btn.setStyleSheet(
             "QPushButton { background-color: #06d6a0; color: #0a1226; border-radius: 10px; padding: 8px 18px; border: none; }"
             "QPushButton:hover { background-color: #2af0bb; }"
@@ -885,7 +946,7 @@ class Dashboard(QtWidgets.QMainWindow):
         self.demo_next_btn.clicked.connect(self._on_demo_next)
         demo_lay.addWidget(self.demo_next_btn, 0)
         self.demo_exit_btn = QtWidgets.QPushButton("Exit")
-        self.demo_exit_btn.setMinimumHeight(70)
+        self.demo_exit_btn.setMinimumHeight(54)
         self.demo_exit_btn.clicked.connect(self._on_demo_exit)
         demo_lay.addWidget(self.demo_exit_btn, 0)
         self.demo_banner.setVisible(False)
@@ -893,18 +954,21 @@ class Dashboard(QtWidgets.QMainWindow):
 
         # Big-text overlay (huge peak Hz + alarm state, visible from far away)
         self.big_banner = QtWidgets.QFrame()
+        self.big_banner.setObjectName("bigBanner")
         self.big_banner.setFrameShape(QtWidgets.QFrame.StyledPanel)
         self.big_banner.setStyleSheet(
-            "QFrame { background-color: #0e0a24; border: 3px solid #ffd166; border-radius: 14px; }"
+            "QFrame#bigBanner { background-color: #0e0a24; border: 3px solid #ffd166; border-radius: 14px; }"
         )
         big_lay = QtWidgets.QHBoxLayout(self.big_banner)
         # Peak frequency big readout
         peak_col = QtWidgets.QVBoxLayout()
         peak_cap = QtWidgets.QLabel("DOMINANT FREQUENCY")
+        self.big_peak_caption = peak_cap
         pc = peak_cap.font(); pc.setPointSize(11); pc.setBold(True); peak_cap.setFont(pc)
         peak_cap.setStyleSheet("color: #aaaaaa;")
         peak_cap.setAlignment(QtCore.Qt.AlignCenter)
         self.big_peak_lbl = QtWidgets.QLabel("— Hz")
+        self.big_peak_lbl.setObjectName("peakReadout")
         bf = self.big_peak_lbl.font(); bf.setPointSize(60); bf.setBold(True)
         self.big_peak_lbl.setFont(bf)
         self.big_peak_lbl.setStyleSheet("color: #ffd166;")
@@ -920,6 +984,7 @@ class Dashboard(QtWidgets.QMainWindow):
         alarm_cap.setStyleSheet("color: #aaaaaa;")
         alarm_cap.setAlignment(QtCore.Qt.AlignCenter)
         self.big_alarm_lbl = QtWidgets.QLabel("— no baseline —")
+        self.big_alarm_lbl.setObjectName("alarmReadout")
         af = self.big_alarm_lbl.font(); af.setPointSize(48); af.setBold(True)
         self.big_alarm_lbl.setFont(af)
         self.big_alarm_lbl.setStyleSheet("color: #888;")
@@ -932,45 +997,66 @@ class Dashboard(QtWidgets.QMainWindow):
 
         # ---- right plot area ----
         plots = pg.GraphicsLayoutWidget()
-        right.addWidget(plots, 1)
+        # Preserve readable chart heights when presentation banners are open.
+        # Smaller windows can scroll the charts instead of crushing their axes.
+        plots.setMinimumHeight(680)
+        plot_scroll = QtWidgets.QScrollArea()
+        plot_scroll.setWidgetResizable(True)
+        plot_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        plot_scroll.setWidget(plots)
+        right.addWidget(plot_scroll, 1)
 
         # Waveform
         self.wave_plot = plots.addPlot(row=0, col=0, title="🌊 Waveform — the sound as a wiggle")
         self.wave_plot.setYRange(-1.0, 1.0)
         self.wave_plot.setLabel("bottom", "Time", units="s")
         self.wave_plot.showGrid(x=True, y=True, alpha=0.2)
-        self.wave_plot.addLegend(offset=(10, 10))
+        self.wave_plot.addLegend(offset=(10, 10), colCount=2,
+                                  brush=pg.mkBrush(14, 10, 36, 220))
         n_wave = len(self.engine.raw_buf)
-        self._wave_t = np.linspace(-WAVEFORM_SECONDS, 0.0, n_wave)
+        self._wave_t = np.arange(-n_wave, 0) / self.engine.fs
+        self.wave_plot.setXRange(-WAVEFORM_SECONDS, 0, padding=0)
+        self.wave_plot.setLabel("left", "Amplitude")
         self.wave_raw_curve = self.wave_plot.plot(
             self._wave_t, self.engine.raw_buf, pen=pg.mkPen((124, 108, 255), width=1.5), name="original")
         self.wave_flt_curve = self.wave_plot.plot(
             self._wave_t, self.engine.flt_buf, pen=pg.mkPen((255, 209, 102), width=1.5), name="filtered")
 
         # Level meter (compact, next to waveform)
-        self.level_plot = plots.addPlot(row=0, col=1, title="🔊 Loud?")
+        self.level_plot = plots.addPlot(row=0, col=1, title="Level · original")
         self.level_plot.setMaximumWidth(160)
         self.level_plot.setYRange(-80, 0)
         self.level_plot.setXRange(0, 1)
+        self.level_plot.setMouseEnabled(x=False, y=False)
         self.level_plot.hideAxis("bottom")
         self.level_bar = pg.BarGraphItem(
             x=[0.5], y0=[-80], height=[0], width=0.6, brush=(80, 220, 120))
         self.level_plot.addItem(self.level_bar)
-        self.level_text = pg.TextItem("", anchor=(0.5, 1.0), color=(230, 230, 230))
-        self.level_text.setPos(0.5, 0)
+        self.level_text = pg.TextItem("— dBFS", anchor=(0.5, 0.0), color=(230, 230, 230),
+                                      fill=pg.mkBrush(14, 10, 36, 220))
+        self.level_text.setPos(0.5, -2)
         self.level_plot.addItem(self.level_text)
 
         # FFT
         self.fft_plot = plots.addPlot(row=1, col=0, colspan=2, title="🎶 FFT — which notes are inside?")
         self.fft_plot.setLogMode(x=True, y=False)
         self.fft_plot.setLabel("bottom", "Frequency", units="Hz")
-        self.fft_plot.setLabel("left", "Magnitude", units="dB")
+        self.fft_plot.getAxis("bottom").enableAutoSIPrefix(False)
+        self.fft_plot.getAxis("bottom").setTicks([[
+            (np.log10(hz), label) for hz, label in (
+                (20, "20"), (50, "50"), (100, "100"), (200, "200"),
+                (500, "500"), (1000, "1k"), (2000, "2k"), (5000, "5k"),
+                (10000, "10k"), (20000, "20k"))
+        ]])
+        self.fft_plot.setLabel("left", "Level", units="dBFS")
         self.fft_plot.setYRange(-100, 0)
         self.fft_plot.showGrid(x=True, y=True, alpha=0.2)
-        self.fft_plot.addLegend(offset=(10, 10))
+        self.fft_plot.addLegend(offset=(10, -10), colCount=3,
+                                 brush=pg.mkBrush(14, 10, 36, 220))
         self._fft_f = np.fft.rfftfreq(FFT_SIZE, 1.0 / self.engine.fs)
         self._fft_f_safe = np.where(self._fft_f <= 0, 1e-1, self._fft_f)
         self._lowmask = self._fft_f < 30
+        self.fft_plot.setXRange(np.log10(20), np.log10(self.engine.fs / 2), padding=0)
         self.fft_raw_curve = self.fft_plot.plot(
             self._fft_f_safe, np.full(self.n_bins, -120.0),
             pen=pg.mkPen((124, 108, 255), width=1.6), name="original")
@@ -982,20 +1068,24 @@ class Dashboard(QtWidgets.QMainWindow):
             pen=pg.mkPen((6, 214, 160), width=1.6, style=QtCore.Qt.DashLine), name="healthy")
         self.peak_marker = pg.InfiniteLine(angle=90, pen=pg.mkPen((239, 71, 111), width=1.5, style=QtCore.Qt.DotLine))
         self.fft_plot.addItem(self.peak_marker)
-        self.peak_text = pg.TextItem("", color=(239, 71, 111), anchor=(0, 1))
+        self.peak_text = pg.TextItem("", color=(239, 71, 111), anchor=(0, 0),
+                                     fill=pg.mkBrush(14, 10, 36, 220))
         self.fft_plot.addItem(self.peak_text)
 
         # Spectrogram
-        self.spec_plot = plots.addPlot(row=2, col=0, colspan=2, title="🌈 Spectrogram — sound colors over time")
+        self.spec_plot = plots.addPlot(row=2, col=0, colspan=2, title="🌈 Spectrogram — original sound, brighter = louder")
         # Time should be along the X axis (left→right) and frequency along Y.
-        self.spec_plot.setLabel("bottom", "Frequency (older →)")
-        self.spec_plot.setLabel("left", "Magnitude", units="dB")
-        self.spec_img_item = pg.ImageItem()
+        self.spec_plot.setLabel("bottom", "Time (newest at right)", units="s")
+        self.spec_plot.setLabel("left", "Frequency", units="Hz")
+        self.spec_img_item = pg.ImageItem(axisOrder="row-major")
+        self.spec_img_item.setImage(self.spec_img.T, autoLevels=False)
         self.spec_plot.addItem(self.spec_img_item)
         # Map image pixels to frequency on y axis
         f_max = self.engine.fs / 2
         # Now X extent = time history (columns), Y extent = frequency (rows)
-        self.spec_img_item.setRect(QtCore.QRectF(0, 0, SPEC_HISTORY, f_max))
+        self.spec_img_item.setRect(QtCore.QRectF(-SPEC_SECONDS, 0, SPEC_SECONDS, f_max))
+        self.spec_plot.setXRange(-SPEC_SECONDS, 0, padding=0)
+        self.spec_plot.setYRange(0, f_max, padding=0)
         cmap = pg.colormap.get("magma")
         self.spec_img_item.setLookupTable(cmap.getLookupTable())
         self.spec_img_item.setLevels([-100, -10])
@@ -1003,11 +1093,15 @@ class Dashboard(QtWidgets.QMainWindow):
         # ---- ML "brain" view: healthy cloud + live dot + alarm boundary ----
         self.feat_plot = plots.addPlot(
             row=3, col=0, colspan=2,
-            title="🔬 The computer's brain — keep the dot inside the healthy circle")
-        self.feat_plot.setLabel('bottom', 'Brightness  (low pitch → high pitch)')
-        self.feat_plot.setLabel('left', 'Noisiness  (smooth hum → rough hiss)')
+            title="🔬 The computer's brain — capture a healthy baseline to begin")
+        self.feat_plot.setLabel('bottom', 'Brightness', units='Hz')
+        self.feat_plot.setLabel('left', 'Noisiness (0–1)')
+        self.feat_plot.getAxis('left').enableAutoSIPrefix(False)
+        self.feat_plot.setXRange(0, self.engine.fs / 2, padding=0)
+        self.feat_plot.setYRange(0, 1, padding=0)
         self.feat_plot.showGrid(x=True, y=True, alpha=0.2)
-        self.feat_plot.addLegend(offset=(10, 10))
+        self.feat_plot.addLegend(offset=(10, 10), colCount=3,
+                                  brush=pg.mkBrush(14, 10, 36, 220))
         # Green cloud = the healthy examples the computer learned
         self.feat_scatter = pg.ScatterPlotItem(
             size=7, pen=None, brush=pg.mkBrush(6, 214, 160, 120), name="healthy examples")
@@ -1029,26 +1123,31 @@ class Dashboard(QtWidgets.QMainWindow):
         layout.setRowStretchFactor(1, 3)  # FFT
         layout.setRowStretchFactor(2, 3)  # spectrogram
         layout.setRowStretchFactor(3, 3)  # ML brain view
+        self.wave_flt_curve.hide()
+        self.fft_flt_curve.hide()
+        self.fft_base_curve.hide()
+        self.peak_marker.hide()
+        self.peak_text.hide()
 
     def _make_slider(self, label, lo, hi, val, cb):
-        row = QtWidgets.QHBoxLayout()
-        lbl = QtWidgets.QLabel(f"{label}: {val} Hz")
+        row = QtWidgets.QVBoxLayout()
+        row.setSpacing(3)
+        lbl = QtWidgets.QLabel(f"{label}: {val:,} Hz")
         slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         slider.setRange(lo, hi)
         slider.setValue(val)
-        slider.valueChanged.connect(lambda v: (lbl.setText(f"{label}: {v} Hz"), cb(v)))
+        slider.valueChanged.connect(lambda v: (lbl.setText(f"{label}: {v:,} Hz"), cb(v)))
         row.addWidget(lbl)
         row.addWidget(slider)
         return slider, (lbl, row)
 
     def _make_filter_row(self, name, lo, hi, val, cb_val, cb_on):
         outer = QtWidgets.QVBoxLayout()
-        emoji = {"Low-pass": "🔇", "High-pass": "🔊"}.get(name, "🎛️")
-        btn = QtWidgets.QPushButton(f"{emoji} {name[:3].upper()}F off")
+        btn = QtWidgets.QPushButton(f"{name} · Off")
         btn.setCheckable(True)
         btn.toggled.connect(cb_on)
         outer.addWidget(btn)
-        slider, (lbl, row) = self._make_slider(f"  {name} cutoff", lo, hi, val, cb_val)
+        slider, (lbl, row) = self._make_slider("Cutoff", lo, hi, val, cb_val)
         outer.addLayout(row)
         # Attach btn for later styling
         outer.btn = btn  # type: ignore[attr-defined]
@@ -1071,12 +1170,48 @@ class Dashboard(QtWidgets.QMainWindow):
                 chosen = i
         if devs:
             self.device_combo.setCurrentIndex(chosen)
+        else:
+            self.device_combo.addItem("No microphone available", userData=None)
+
+    def _sync_controls(self):
+        """Keep all controls tied to the same actual audio/capture state."""
+        running = self.engine.is_running
+        self.start_btn.blockSignals(True)
+        self.start_btn.setChecked(running)
+        self.start_btn.blockSignals(False)
+        self.start_btn.setText("■  Stop listening" if running else "▶  Start listening")
+        self.start_btn.setEnabled(running or self.device_combo.currentData() is not None
+                                  or self.synth_combo.currentData() is not None)
+        self.synth_inject_cb.setEnabled(self.synth_combo.currentData() is not None
+                                        and self.device_combo.currentData() is not None)
+        ready = running and self.engine.samples_received >= FFT_SIZE
+        self.baseline_btn.setEnabled(ready and not self._baseline_capturing)
+        self.clear_baseline_btn.setEnabled(self.baseline_db is not None or self._baseline_capturing)
+        self.record_btn.setEnabled(running and not self.engine._recording)
+        has_clip = self.engine.last_record_raw is not None and not self.engine._recording
+        self.play_raw_btn.setEnabled(has_clip)
+        self.play_flt_btn.setEnabled(has_clip and self.engine.chain.any_on)
+        sources = []
+        if self.engine._stream is not None:
+            sources.append("microphone")
+        if self.engine.is_synth_active():
+            sources.append(self.engine.synth.preset)
+        self.source_status.setText(
+            f"Live · {' + '.join(sources)} · {self.engine.fs:,} Hz"
+            if running else "Stopped — choose a source to begin.")
+
+    def _on_device_changed(self, _index: int):
+        if self.engine.is_running and (not self.engine.is_synth_active()
+                                       or self.synth_inject_cb.isChecked()):
+            self._on_clear_baseline()
+            self._on_start_toggled(True)
+        self._sync_controls()
 
     def _on_samplerate_changed(self, new_fs: int):
         """Rebuild fs-dependent state when the engine adopts a new sample rate."""
         # Waveform time axis (length matches new ring buffer)
         n_wave = len(self.engine.raw_buf)
-        self._wave_t = np.linspace(-WAVEFORM_SECONDS, 0.0, n_wave)
+        self._wave_t = np.arange(-n_wave, 0) / new_fs
 
         # FFT frequency grid + dependent caches
         self._fft_f = np.fft.rfftfreq(FFT_SIZE, 1.0 / new_fs)
@@ -1085,13 +1220,31 @@ class Dashboard(QtWidgets.QMainWindow):
 
         # Spectrogram mapping: X=time history, Y=frequency
         f_max = new_fs / 2
-        self.spec_img_item.setRect(QtCore.QRectF(0, 0, SPEC_HISTORY, f_max))
+        self.spec_img_item.setRect(QtCore.QRectF(-SPEC_SECONDS, 0, SPEC_SECONDS, f_max))
+        self.spec_plot.setYRange(0, f_max, padding=0)
+        self.fft_plot.setXRange(np.log10(20), np.log10(f_max), padding=0)
 
         # Clear the spectrogram + any baseline (it was captured at the old fs)
         self.spec_img.fill(-120.0)
         self._spec_w = 0
-        if self.baseline_db is not None:
-            self._on_clear_baseline()
+        self._last_plot_sample = 0
+        self._on_clear_baseline()
+        maximum = min(20000, int(new_fs * 0.499))
+        chain = self.engine.chain
+        controls = (
+            (self.lp_slider, self.lp_lbl, "Cutoff", maximum, chain.lp_cut),
+            (self.hp_slider, self.hp_lbl, "Cutoff", min(10000, maximum), chain.hp_cut),
+            (self.bp_lo_slider, self.bp_lo_lbl[0], "Lower cutoff", maximum - 1, chain.bp_lo),
+            (self.bp_hi_slider, self.bp_hi_lbl[0], "Upper cutoff", maximum, chain.bp_hi),
+        )
+        for slider, label, name, limit, value in controls:
+            slider.blockSignals(True)
+            slider.setMaximum(limit)
+            slider.setValue(int(value))
+            slider.blockSignals(False)
+            label.setText(f"{name}: {slider.value():,} Hz")
+        chain.update_cutoffs(lp=self.lp_slider.value(), hp=self.hp_slider.value(),
+                             bp_lo=self.bp_lo_slider.value(), bp_hi=self.bp_hi_slider.value())
 
         # Show the actual running rate in the status / title for transparency
         self.setWindowTitle(
@@ -1101,58 +1254,69 @@ class Dashboard(QtWidgets.QMainWindow):
     # -- handlers --------------------------------------------------------
     def _on_start_toggled(self, on: bool):
         if on:
+            preset = self.synth_combo.currentData()
+            if preset is not None and not self.engine.is_synth_active():
+                self.engine.start_synth(preset)
             # In replace mode, an active soundboard preset owns the stream.
             # In additive mode, start the mic so the synth can be injected.
             if self.engine.is_synth_active() and not self.engine._synth_additive:
-                self.start_btn.setText("⏸ Stop listening")
+                self._sync_controls()
                 return
             idx = self.device_combo.currentData()
             if idx is None:
-                self.start_btn.setChecked(False)
+                if self.synth_combo.currentData() is not None:
+                    self.engine.start_synth(self.synth_combo.currentData())
+                self._sync_controls()
                 return
             try:
                 self.engine.start(int(idx))
-                self.start_btn.setText("⏸ Stop listening")
             except Exception as e:
                 QtWidgets.QMessageBox.critical(self, "Stream error", str(e))
-                self.start_btn.setChecked(False)
         else:
             self.engine.stop()
             self.engine.stop_synth()
-            # If user stopped, also reset the soundboard combo to Off
-            if self.synth_combo.currentIndex() != 0:
-                self.synth_combo.blockSignals(True)
-                self.synth_combo.setCurrentIndex(0)
-                self.synth_combo.blockSignals(False)
-            self.start_btn.setText("▶  Start listening")
+            if self._baseline_capturing:
+                self._on_clear_baseline()
+        self._sync_controls()
+        self._update_plots()
 
     def _on_filter_toggled(self, which, on):
         chain = self.engine.chain
         if which == "lp":
             chain.lp_on = on
-            sender = self.sender()
-            sender.setText("🔇 LPF — keep low sounds" if on else "🔇 LPF off")
+            self.lp_btn.btn.setText(f"Low-pass · {'On' if on else 'Off'}")
         elif which == "hp":
             chain.hp_on = on
-            sender = self.sender()
-            sender.setText("🔊 HPF — keep high sounds" if on else "🔊 HPF off")
+            self.hp_btn_row.btn.setText(f"High-pass · {'On' if on else 'Off'}")
         elif which == "bp":
             chain.bp_on = on
-            self.bp_btn.setText("🎯 BPF — keep middle band" if on else "🎯 BPF off")
+            self.bp_btn.setText(f"Band-pass · {'On' if on else 'Off'}")
+        chain._rebuild()
+        self._sync_controls()
 
     def _on_lp_changed(self, v): self.engine.chain.update_cutoffs(lp=v)
     def _on_hp_changed(self, v): self.engine.chain.update_cutoffs(hp=v)
-    def _on_bp_lo_changed(self, v): self.engine.chain.update_cutoffs(bp_lo=v)
-    def _on_bp_hi_changed(self, v): self.engine.chain.update_cutoffs(bp_hi=v)
+    def _on_bp_lo_changed(self, v):
+        if v >= self.bp_hi_slider.value():
+            self.bp_hi_slider.setValue(v + 1)
+        self.engine.chain.update_cutoffs(bp_lo=v, bp_hi=self.bp_hi_slider.value())
+
+    def _on_bp_hi_changed(self, v):
+        if v <= self.bp_lo_slider.value():
+            self.bp_lo_slider.setValue(v - 1)
+        self.engine.chain.update_cutoffs(bp_lo=self.bp_lo_slider.value(), bp_hi=v)
 
     def _on_capture_baseline(self):
         # Start a rolling average across BASELINE_SECONDS of audio.
-        if self._baseline_capturing:
+        if (self._baseline_capturing or not self.engine.is_running
+                or self.engine.samples_received < FFT_SIZE):
             return
+        self._on_clear_baseline()
         self._baseline_capturing = True
         self._baseline_power_sum = np.zeros(self.n_bins, dtype=np.float64)
         self._baseline_frames = 0
         self._baseline_feats = []
+        self._baseline_last_sample = self.engine.samples_received
         self._baseline_end_ms = int(QtCore.QDateTime.currentMSecsSinceEpoch()
                                     + BASELINE_SECONDS * 1000)
         if self._baseline_timer is None:
@@ -1162,8 +1326,17 @@ class Dashboard(QtWidgets.QMainWindow):
         self._baseline_timer.start(100)
         self.baseline_btn.setEnabled(False)
         self.baseline_btn.setText(f"Capturing baseline… {BASELINE_SECONDS:.0f}s")
+        self._sync_controls()
 
     def _baseline_tick(self):
+        if not self._baseline_capturing:
+            return
+        if not self.engine.is_running:
+            self._on_clear_baseline()
+            return
+        if self.engine.samples_received == self._baseline_last_sample:
+            return
+        self._baseline_last_sample = self.engine.samples_received
         # Accumulate one FFT power frame + its 2 features from recent audio.
         spec_db = self._compute_fft_db(self.engine.latest(FFT_SIZE)[0])
         power = np.power(10.0, spec_db / 10.0)
@@ -1208,15 +1381,16 @@ class Dashboard(QtWidgets.QMainWindow):
             self.feat_scatter.setData(feats[:, 0].tolist(), feats[:, 1].tolist())
             self._update_baseline_circle_display()
             self.fft_base_curve.setData(self._fft_f_safe, self.baseline_db)
+            self.fft_base_curve.show()
+            self.feat_plot.enableAutoRange()
             self.feat_plot.setTitle(
-                "🔬 The computer's brain — keep the dot inside the healthy circle")
-            self.baseline_btn.setText(
-                f"✓ Learned from {self._baseline_frames} examples — recapture")
+                "🔬 The computer's brain — stay inside the healthy boundary")
+            self.baseline_btn.setText("🎓 Recapture baseline")
         else:
-            self.baseline_btn.setText("Capture baseline")
+            self.baseline_btn.setText("🎓 Capture baseline")
         self._baseline_capturing = False
         self._baseline_power_sum = None
-        self.baseline_btn.setEnabled(True)
+        self._sync_controls()
 
     def _on_clear_baseline(self):
         # Cancel any in-progress capture
@@ -1230,22 +1404,28 @@ class Dashboard(QtWidgets.QMainWindow):
         self._baseline_feat_stds = None
         self._baseline_radius_norm = None
         self._baseline_feats = []
+        self.anomaly_score = 0.0
         self.fft_base_curve.setData(self._fft_f_safe, np.full(self.n_bins, -120.0))
+        self.fft_base_curve.hide()
         self.feat_scatter.setData([], [])
         self.feat_circle.setData([], [])
         self.feat_curr.setData([], [])
         self.feat_plot.setTitle(
             "🔬 The computer's brain — capture a healthy baseline to begin")
-        self.baseline_btn.setText("Capture baseline")
+        self.feat_plot.setXRange(0, self.engine.fs / 2, padding=0)
+        self.feat_plot.setYRange(0, 1, padding=0)
+        self.baseline_btn.setText("🎓 Capture baseline")
         self.anomaly_lbl.setText("Anomaly score: — (no baseline yet)")
         self.anomaly_lbl.setStyleSheet("")
         self.big_alarm_lbl.setText("— no baseline —")
         self.big_alarm_lbl.setStyleSheet("color: #888;")
+        self._sync_controls()
 
     def _on_thresh_changed(self, v):
         self.anomaly_threshold = float(v)
         # Grow/shrink the healthy boundary circle to match the new sensitivity.
         self._update_baseline_circle_display()
+        self._update_plots()
 
     def _update_baseline_circle_display(self):
         """Draw the alarm boundary = healthy radius × sensitivity, on the raw axes.
@@ -1267,6 +1447,8 @@ class Dashboard(QtWidgets.QMainWindow):
 
     # -- soundboard ------------------------------------------------------
     def _on_synth_inject_toggled(self, additive: bool):
+        if self._baseline_capturing:
+            self._on_clear_baseline()
         self.engine.set_synth_mode(additive)
         # Additive mixes the synth into the live mic. If the user is meant to be
         # listening (Start is on) but replace-mode had stopped the mic, restart
@@ -1279,8 +1461,12 @@ class Dashboard(QtWidgets.QMainWindow):
                         self.engine.start(int(idx))
                     except Exception as e:
                         QtWidgets.QMessageBox.critical(self, "Stream error", str(e))
+        self._sync_controls()
 
     def _on_synth_changed(self, _idx: int):
+        if self._baseline_capturing:
+            self._on_clear_baseline()
+        self.engine.cancel_recording()
         preset = self.synth_combo.currentData()
         if preset is None:
             # Switch back to mic if the user previously had the stream on
@@ -1292,16 +1478,18 @@ class Dashboard(QtWidgets.QMainWindow):
                         self.engine.start(int(idx))
                     except Exception as e:
                         QtWidgets.QMessageBox.critical(self, "Stream error", str(e))
-                        self.start_btn.setChecked(False)
         else:
             # Start synth; in additive mode it mixes into the mic if running.
             self.engine.start_synth(preset)
-            # Reflect "stream running" state on the Start button
-            if not self.start_btn.isChecked():
-                self.start_btn.blockSignals(True)
-                self.start_btn.setChecked(True)
-                self.start_btn.setText("⏸ Stop stream")
-                self.start_btn.blockSignals(False)
+            if self.engine._synth_additive and self.engine._stream is None:
+                idx = self.device_combo.currentData()
+                if idx is not None:
+                    try:
+                        self.engine.start(int(idx))
+                    except Exception as e:
+                        QtWidgets.QMessageBox.critical(self, "Stream error", str(e))
+        self._sync_controls()
+        self._update_plots()
 
     # -- big-text / demo script -----------------------------------------
     def _on_bigtext_toggled(self, on: bool):
@@ -1309,17 +1497,17 @@ class Dashboard(QtWidgets.QMainWindow):
 
     DEMO_STEPS = [
         ("🎧 Step 1 — Pick a sound source",
-         "Choose the USB-C mic in the dropdown, or pick a Soundboard preset if you don’t have a real machine. Then press ▶ Start listening."),
+         "Choose a microphone and press Start listening, or choose a soundboard preset to start a simulated machine."),
         ("🎯 Step 2 — Learn the healthy sound",
          "Let the machine purr along normally. Press 🎓 Capture baseline and hold still while it listens for 5 seconds."),
         ("🔨 Step 3 — Break something! (gently)",
          "Tap the frame, push on the belt, or switch the Soundboard to Imbalance or Bearing rattle. Watch the alarm flash ⚠ ANOMALY."),
         ("🎯 Step 4 — Zoom in on the fault",
-         "Turn on the 🎯 Band-pass filter and drag its low/high sliders around the suspicious peak in the FFT."),
+         "Turn on Band-pass and set its lower and upper cutoffs around the suspicious peak in the FFT."),
         ("🔴 Step 5 — Record what you hear",
          "Press 🔴 Record on the left to capture a 3-second clip of the faulty sound."),
         ("▶ Step 6 — Hear it cleaned up",
-         "Press ▶ Play filtered. You’ll *hear* the fault isolated by your band-pass filter — magic!"),
+         "Press Play filtered to hear the frequencies kept by your band-pass filter. Compare with Play original."),
         ("🎉 You did it!",
          "That’s the whole predictive-maintenance loop: listen → learn healthy → spot the fault → isolate it. Press ↺ to restart, or Exit to play freely."),
     ]
@@ -1357,24 +1545,37 @@ class Dashboard(QtWidgets.QMainWindow):
 
     def _on_record_clicked(self):
         self.engine.start_recording()
-        self.record_status.setText(f"Recording {RECORD_SECONDS:.0f}s …")
-        QtCore.QTimer.singleShot(
-            int(RECORD_SECONDS * 1000) + 200, self._after_recording)
+        if self.engine._recording:
+            self.record_status.setText(f"Recording {RECORD_SECONDS:.0f}s …")
+        self._sync_controls()
 
-    def _after_recording(self):
-        if self.engine.last_record_raw is not None:
+    def _after_recording(self, completed: bool):
+        if completed and self.engine.last_record_raw is not None:
             self.record_status.setText(
-                f"Recorded {len(self.engine.last_record_raw)/self.engine.fs:.1f}s ✓")
+                f"Recorded {len(self.engine.last_record_raw)/self.engine.last_record_fs:.1f}s ✓")
         else:
-            self.record_status.setText("Recording failed.")
+            previous = " Previous clip kept." if self.engine.last_record_raw is not None else ""
+            self.record_status.setText(f"Recording cancelled.{previous}")
+        self._sync_controls()
 
     def _play_back(self, filtered: bool):
         raw = self.engine.last_record_raw
         if raw is None:
             self.record_status.setText("Nothing recorded yet.")
             return
-        # Always recompute filtered using *current* filter settings
-        clip = self.engine.chain.process_offline(raw) if filtered else raw
+        # Apply today's settings at the clip's capture rate, even after a
+        # device change. Coefficients from the live rate would shift cutoffs.
+        if filtered:
+            current = self.engine.chain
+            playback_chain = FilterChain(self.engine.last_record_fs)
+            playback_chain.lp_on = current.lp_on
+            playback_chain.hp_on = current.hp_on
+            playback_chain.bp_on = current.bp_on
+            playback_chain.update_cutoffs(lp=current.lp_cut, hp=current.hp_cut,
+                                          bp_lo=current.bp_lo, bp_hi=current.bp_hi)
+            clip = playback_chain.process_offline(raw)
+        else:
+            clip = raw.copy()
         clip = np.asarray(clip, dtype=np.float32)
 
         # Gentle level matching:
@@ -1418,7 +1619,9 @@ class Dashboard(QtWidgets.QMainWindow):
             x = x[-FFT_SIZE:]
         # Window is cached once — rebuilding np.hanning each tick is wasteful
         X = np.fft.rfft(x * self._fft_window)
-        mag = np.abs(X) * (1.0 / (FFT_SIZE / 2))
+        # Correct the Hann window's coherent gain: a full-scale sine is 0 dBFS.
+        mag = np.abs(X) * (2.0 / self._fft_window.sum())
+        mag[[0, -1]] *= 0.5
         return 20.0 * np.log10(mag + 1e-9)
 
     def _features_from_db(self, spec_db: np.ndarray) -> tuple[float, float]:
@@ -1443,6 +1646,21 @@ class Dashboard(QtWidgets.QMainWindow):
         the sensitivity. score < 1 means inside the healthy cloud; the alarm
         rings once the dot leaves the boundary circle.
         """
+        if self._baseline_capturing:
+            self.feat_curr.setData([], [])
+            self.big_alarm_lbl.setText("Learning…")
+            self.big_alarm_lbl.setStyleSheet("color: #ffd166;")
+            self.anomaly_lbl.setText(f"Learning healthy sound · {self._baseline_frames} examples")
+            self.anomaly_lbl.setStyleSheet("")
+            return
+        if not self.engine.is_running or self.engine.samples_received < FFT_SIZE:
+            self.feat_curr.setData([], [])
+            state = "Waiting for audio…" if self.engine.is_running else "Stopped"
+            self.big_alarm_lbl.setText(state)
+            self.big_alarm_lbl.setStyleSheet("color: #a89cd9;")
+            self.anomaly_lbl.setText(f"{state} · no live assessment")
+            self.anomaly_lbl.setStyleSheet("")
+            return
         if self._baseline_feat_means is None or self._baseline_radius_norm is None:
             self.feat_curr.setData([], [])
             self.big_alarm_lbl.setText("— no baseline —")
@@ -1485,6 +1703,7 @@ class Dashboard(QtWidgets.QMainWindow):
     # -- main GUI tick ---------------------------------------------------
     def _update_plots(self):
         self._tick += 1
+        self._sync_controls()
         raw, flt = self.engine.get_views()
         any_filt = self.engine.chain.any_on
 
@@ -1512,7 +1731,11 @@ class Dashboard(QtWidgets.QMainWindow):
             color = (80, 220, 120)
         db_clamped = float(np.clip(db, -80.0, 0.0))
         self.level_bar.setOpts(height=[db_clamped - (-80)], brush=pg.mkBrush(*color))
-        self.level_text.setText(f"{db:5.1f} dB")
+        running = self.engine.is_running and self.engine.samples_received >= FFT_SIZE
+        self.level_plot.setTitle(f"Level · {'filtered' if any_filt else 'original'}")
+        self.level_text.setText(f"{db:5.1f} dBFS" if running else "— dBFS")
+        if not running:
+            self.level_bar.setOpts(height=[0])
 
         # FFT — compute on the most recent FFT_SIZE samples without copying
         r_fft, f_fft = self.engine.latest(FFT_SIZE)
@@ -1520,6 +1743,8 @@ class Dashboard(QtWidgets.QMainWindow):
         flt_db = self._compute_fft_db(f_fft)
         show_raw = self.show_raw_cb.isChecked()
         show_flt = self.show_flt_cb.isChecked() and any_filt
+        self.big_peak_caption.setText(
+            f"DOMINANT FREQUENCY · {'FILTERED' if show_flt else 'ORIGINAL'}")
         if show_raw:
             self.fft_raw_curve.setData(self._fft_f_safe, raw_db)
         flt_visible_now = self.fft_flt_curve.isVisible()
@@ -1533,24 +1758,31 @@ class Dashboard(QtWidgets.QMainWindow):
         # Dominant-frequency marker (use whichever trace user is focusing on).
         # Use a copy here so the low-bin peak mask does not flatten the FFT
         # trace or spectrogram data shown to the user.
-        spec_for_peak = (flt_db if any_filt else raw_db).copy()
+        spec_for_peak = (flt_db if show_flt else raw_db).copy()
         spec_for_peak[self._lowmask] = -200.0
         k = int(np.argmax(spec_for_peak))
         peak_hz = float(self._fft_f[k])
         peak_db = float(spec_for_peak[k])
-        if peak_hz > 0:
+        has_peak = running and (show_raw or show_flt) and peak_db > -100
+        self.peak_marker.setVisible(has_peak)
+        self.peak_text.setVisible(has_peak)
+        if has_peak:
             log_hz = np.log10(peak_hz)
             self.peak_marker.setPos(log_hz)
-            self.peak_text.setPos(log_hz, peak_db)
-            self.peak_text.setText(f"  peak: {peak_hz:.0f} Hz ({peak_db:.0f} dB)")
-            if self.bigtext_cb.isChecked():
-                self.big_peak_lbl.setText(f"{peak_hz:,.0f} Hz")
+            x_min, x_max = self.fft_plot.viewRange()[0]
+            self.peak_text.setAnchor((1, 0) if log_hz > (x_min + x_max) / 2 else (0, 0))
+            self.peak_text.setPos(log_hz, min(peak_db + 12, -2))
+            self.peak_text.setText(f"  {'Filtered' if show_flt else 'Original'} peak: {peak_hz:.0f} Hz ({peak_db:.0f} dBFS)")
+            self.big_peak_lbl.setText(f"{peak_hz:,.0f} Hz")
+        else:
+            self.big_peak_lbl.setText("— Hz")
 
         # Spectrogram update (raw spectrum, ring-indexed — no np.roll)
         # Only advance the spectrogram when microphone or synth is active.
-        if (self.engine._stream is not None) or self.engine.is_synth_active():
+        if running and self.engine.samples_received != self._last_plot_sample:
             self.spec_img[self._spec_w, :] = raw_db
             self._spec_w = (self._spec_w + 1) % SPEC_HISTORY
+            self._last_plot_sample = self.engine.samples_received
         # Build a transposed view (oldest → newest) only every other tick;
         # setImage is the heaviest call in the redraw path.
         if self._tick % 2 == 0:
@@ -1561,8 +1793,8 @@ class Dashboard(QtWidgets.QMainWindow):
             # `ordered` is (time_rows, freq_cols). We want Image shape
             # (freq, time) so transpose before passing to setImage. The
             # ImageItem rect maps X→time and Y→frequency.
-            # Flip frequency axis so low frequencies appear at the bottom
-            self.spec_img_item.setImage(np.rot90(ordered.T, k=0), autoLevels=False)
+            # Row-major image: rows are frequency, columns are time.
+            self.spec_img_item.setImage(ordered.T, autoLevels=False)
 
         # ---- ML "brain": one distance score drives the picture AND the alarm ----
         self._update_ml(raw_db)
@@ -1572,6 +1804,9 @@ class Dashboard(QtWidgets.QMainWindow):
 
     # -- shutdown --------------------------------------------------------
     def closeEvent(self, event):
+        self.timer.stop()
+        if self._baseline_timer is not None:
+            self._baseline_timer.stop()
         try:
             sd.stop()
         except Exception:
